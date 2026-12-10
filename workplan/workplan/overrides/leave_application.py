@@ -267,6 +267,8 @@ def get_number_of_leave_day_for_employee_doc(
 ) -> float:
 	"""Returns number of leave days between 2 dates after considering half day and holidays
 	(Based on the include_holiday setting in Leave Type)"""
+	from_date = getdate(from_date)
+	to_date = getdate(to_date)
 	workplan = get_current_workplan(employee_doc, from_date)
 	result = 0
 	start = from_date
@@ -554,9 +556,9 @@ def get_leaves_for_period(
 				continue
 			processed_leave_entry_from_dates.add(leave_entry.from_date)
 			if leave_entry.from_date < getdate(from_date):
-				leave_entry.from_date = from_date
+				leave_entry.from_date = getdate(from_date)
 			if leave_entry.to_date > getdate(to_date):
-				leave_entry.to_date = to_date
+				leave_entry.to_date = getdate(to_date)
 
 			half_day = 0
 			half_day_date = None
