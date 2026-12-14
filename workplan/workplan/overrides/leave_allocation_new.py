@@ -7,19 +7,30 @@ from hrms.hr.doctype.leave_allocation.leave_allocation import (
 )
 from hrms.hr.doctype.leave_ledger_entry.leave_ledger_entry import create_leave_ledger_entry
 
+from workplan.workplan.overrides.parental_leave import (
+	calc_parental_leave_reduction,
+	get_carry_forward_expiry_date,
+	is_allocation_carry_forward_protected,
+	is_carry_forward_amount_protected,
+)
 
-def update_all_allocations(employee_doc, method):
+
+def update_all_allocations(employee_doc, method, *, ignore_permissions=False):
+	"""Recalculates the allocations of the current and the next year. `ignore_permissions` only for callers
+	that already checked the permission of the user for the triggering action (see parental_leave)."""
 	if getattr(frappe.local, "workplan_patch_running", False):
 		return
 	today = getdate()
 	next_year = today.year + 1
 	first_day_next_year = getdate(f"{next_year}-01-01")
 	first_day_this_year = getdate(f"{today.year}-01-01")
-	update_allocation_for_year(employee_doc, first_day_this_year, today)
-	update_allocation_for_year(employee_doc, first_day_next_year, today)
+	for first_day_of_year in (first_day_this_year, first_day_next_year):
+		update_allocation_for_year(
+			employee_doc, first_day_of_year, today, ignore_permissions=ignore_permissions
+		)
 
 
-def update_allocation_for_year(employee_doc, first_day_of_year_date, today):
+def update_allocation_for_year(employee_doc, first_day_of_year_date, today, *, ignore_permissions=False):
 	last_day_of_year_date = getdate(f"{first_day_of_year_date.year}-12-31")
 	last_day_last_year_date = getdate(f"{first_day_of_year_date.year - 1}-12-31")
 	leave_types = frappe.get_all("Leave Type")
@@ -41,10 +52,11 @@ def update_allocation_for_year(employee_doc, first_day_of_year_date, today):
 						employee_doc.name,
 						leave_type_doc.name,
 						first_day_of_year_date.year,
+						ignore_permissions=ignore_permissions,
 					)
 				elif allocation_name:
 					# no allocation leads to deletion
-					remove_allocation(allocation_name)
+					remove_allocation(allocation_name, ignore_permissions=ignore_permissions)
 			else:
 				if leave_type_doc.is_carry_forward and first_day_of_year_date.year == today.year:
 					carry_forward_days = get_carry_forward_days(
@@ -60,6 +72,7 @@ def update_allocation_for_year(employee_doc, first_day_of_year_date, today):
 						employee_doc.name,
 						leave_type_doc.name,
 						first_day_of_year_date.year,
+						ignore_permissions=ignore_permissions,
 					)
 				else:
 					update_allocation(
@@ -69,12 +82,18 @@ def update_allocation_for_year(employee_doc, first_day_of_year_date, today):
 						employee_doc.name,
 						leave_type_doc.name,
 						first_day_of_year_date.year,
+						ignore_permissions=ignore_permissions,
 					)
 
 
 def get_carry_forward_days(employee_doc, leave_type, from_year_date, to_year):
 	"""Carry forwarded leaves into `to_year` (int): the already booked carry forward or, if there is none yet,
-	the unused leaves of the allocation that covers `from_year_date`."""
+	the unused leaves of the allocation that covers `from_year_date`. The maximum carry forward does not apply
+	if there is parental leave in the previous year (§ 17 Abs. 2 BEEG, see is_carry_forward_amount_protected).
+	If the carry forward into the previous year was protected and there is no parental leave in the previous
+	year, the unused protected carry forward expires (December 31st of the year after the parental leave): only
+	the new leaves of the previous year are carried forward. Parental leave in `to_year` only protects the
+	booked carry forward from expiry, not its amount."""
 	to_year_first_day = getdate(f"{to_year}-01-01")
 	to_year_last_day = getdate(f"{to_year}-12-31")
 	# expiry entries (is_expired = 1) are carry forward entries as well, but must not reduce the booked value
@@ -100,16 +119,40 @@ def get_carry_forward_days(employee_doc, leave_type, from_year_date, to_year):
 		unused_leaves = get_unused_leaves(
 			employee_doc.name, leave_type, from_allocation_doc.from_date, from_allocation_doc.to_date
 		)
+		amount_protected = is_carry_forward_amount_protected(employee_doc.name, to_year)
+		if (
+			unused_leaves
+			and from_allocation_doc.get("custom_carry_forward_protected")
+			and not amount_protected
+		):
+			# § 17 Abs. 2 BEEG: the protected carry forward expires at the end of its year, only the new leaves
+			# of that year are carried forward regularly; leaves taken count against the carry forward first
+			unused_leaves = min(
+				unused_leaves,
+				max(
+					flt(from_allocation_doc.new_leaves_allocated)
+					- flt(from_allocation_doc.custom_carried_forward),
+					0,
+				),
+			)
 		if unused_leaves:
 			max_carry_forwarded_leaves = frappe.db.get_value(
 				"Leave Type", leave_type, "maximum_carry_forwarded_leaves"
 			)
-			if max_carry_forwarded_leaves and unused_leaves > flt(max_carry_forwarded_leaves):
+			if (
+				max_carry_forwarded_leaves
+				and unused_leaves > flt(max_carry_forwarded_leaves)
+				and not amount_protected
+			):
 				unused_leaves = flt(max_carry_forwarded_leaves)
 	return unused_leaves
 
 
-def insert_new_allocation(employee_name, leave_type, allocation_value, year):
+def insert_new_allocation(
+	employee_name, leave_type, allocation_value, year, carry_forward_days=0, *, ignore_permissions=False
+):
+	"""`carry_forward_days` are part of `allocation_value` (like on update) and are booked as carry forward on
+	submit (see CustomLeaveAllocation.create_leave_ledger_entry), not as new leaves."""
 	end = getdate(f"{year}-12-31")
 	start = getdate(f"{year}-01-01")
 	allocation_doc = frappe.get_doc(
@@ -121,35 +164,52 @@ def insert_new_allocation(employee_name, leave_type, allocation_value, year):
 			"to_date": end,
 			"total_leaves_allocated": allocation_value,
 			"new_leaves_allocated": allocation_value,
+			"custom_carried_forward": carry_forward_days,
 			"docstatus": 1,
 		}
 	)
-	allocation_doc.insert()
+	allocation_doc.flags.workplan_book_carry_forward = True
+	allocation_doc.insert(ignore_permissions=ignore_permissions)
 
 
-def remove_allocation(allocation_name):
+def remove_allocation(allocation_name, *, ignore_permissions=False):
 	"""Removes a submitted allocation whose value dropped to 0.
 
 	HRMS does not allow allocations with 0 leaves (except for earned/compensatory leave types) and
 	submitted documents cannot be deleted directly, so the allocation is cancelled first (which removes
 	its Leave Ledger Entries via HRMS) and deleted afterwards."""
 	allocation_doc = frappe.get_doc("Leave Allocation", allocation_name)
+	allocation_doc.flags.ignore_permissions = ignore_permissions
 	if allocation_doc.docstatus == 1:
 		allocation_doc.cancel()
-	frappe.delete_doc("Leave Allocation", allocation_doc.name)
+	frappe.delete_doc("Leave Allocation", allocation_doc.name, ignore_permissions=ignore_permissions)
 
 
 def update_allocation(
-	allocation_name, new_allocated_value, carry_forward_days, employee_name, leave_type, year
+	allocation_name,
+	new_allocated_value,
+	carry_forward_days,
+	employee_name,
+	leave_type,
+	year,
+	*,
+	ignore_permissions=False,
 ):
 	if allocation_name:
 		allocation_doc = frappe.get_doc("Leave Allocation", allocation_name)
 		allocation_doc.new_leaves_allocated = new_allocated_value
 		if not flt(allocation_doc.custom_carried_forward) > 0:
 			allocation_doc.custom_carried_forward = carry_forward_days
-		allocation_doc.save()
+		allocation_doc.save(ignore_permissions=ignore_permissions)
 	else:
-		insert_new_allocation(employee_name, leave_type, new_allocated_value, year)
+		insert_new_allocation(
+			employee_name,
+			leave_type,
+			new_allocated_value,
+			year,
+			carry_forward_days,
+			ignore_permissions=ignore_permissions,
+		)
 
 
 def get_allocation_name(employee_name, leave_type, date):
@@ -255,6 +315,11 @@ def calc_allocation_value(employee_doc, from_date, leave_type):
 			days_allocated += days_allocated_in_workplan
 			workplan = get_next_workplan(employee_doc, end)
 
+	# § 17 Abs. 1 BEEG: 1/12 less for every full month of parental leave (rounded against float noise)
+	reduction = calc_parental_leave_reduction(employee_doc, from_date.year, leave_type)
+	if reduction:
+		days_allocated = max(flt(days_allocated - reduction, 9), 0)
+
 	allocation_doc = get_allocation_doc(employee_doc.name, leave_type_doc.name, last_day)
 
 	# if the allocation has carry_forward already set (only human created allocations) no additional carry forward is set
@@ -324,22 +389,7 @@ def custom_update_leave_ledger_entries(leave_allocation: LeaveAllocation, submit
 		)
 		existing_carried_forward = sum(entry.leaves for entry in entries)
 		if not existing_carried_forward:
-			leaves_to_be_added = leaves_to_be_added - flt(leave_allocation.custom_carried_forward)
-			expiry_days = frappe.db.get_value(
-				"Leave Type", leave_allocation.leave_type, "expire_carry_forwarded_leaves_after_days"
-			)
-			end_date = (
-				add_days(leave_allocation.from_date, expiry_days - 1)
-				if expiry_days
-				else leave_allocation.to_date
-			)
-			args = dict(
-				leaves=flt(leave_allocation.custom_carried_forward),
-				from_date=leave_allocation.from_date,
-				to_date=min(getdate(end_date), getdate(leave_allocation.to_date)),
-				is_carry_forward=1,
-			)
-			create_leave_ledger_entry(leave_allocation, args, submit)
+			leaves_to_be_added = leaves_to_be_added - book_carry_forward(leave_allocation, submit)
 		else:
 			leaves_to_be_added = leaves_to_be_added - flt(existing_carried_forward)
 
@@ -352,3 +402,22 @@ def custom_update_leave_ledger_entries(leave_allocation: LeaveAllocation, submit
 		)
 		create_leave_ledger_entry(leave_allocation, args, submit)
 		leave_allocation.db_update()
+
+
+def book_carry_forward(leave_allocation: LeaveAllocation, submit=True) -> float:
+	"""Books `custom_carried_forward` (part of new_leaves_allocated) as carry forward ledger entry, used on update
+	(custom_update_leave_ledger_entries) and on insert (CustomLeaveAllocation.create_leave_ledger_entry).
+	Whether it is protected by parental leave is decided now and stored: the expiry reads the flag. Parental
+	leave approved or cancelled later decides it again (see parental_leave.refresh_carry_forward_protection).
+	Returns the booked leaves."""
+	carry_forward = flt(leave_allocation.custom_carried_forward)
+	protected = is_allocation_carry_forward_protected(leave_allocation)
+	args = dict(
+		leaves=carry_forward,
+		from_date=leave_allocation.from_date,
+		to_date=get_carry_forward_expiry_date(leave_allocation, protected),
+		is_carry_forward=1,
+	)
+	create_leave_ledger_entry(leave_allocation, args, submit)
+	leave_allocation.db_set("custom_carry_forward_protected", int(protected), update_modified=False)
+	return carry_forward

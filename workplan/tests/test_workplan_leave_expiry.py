@@ -179,6 +179,33 @@ class TestLeaveExpiry(WorkplanTestCase):
 			process_expired_allocation()
 			self.assertEqual(expiry_entries(allocation.name), expired)
 
+	def test_allocation_with_only_carry_forward_expires(self):
+		"""Without separate carry forward expiry the carry forward expires with the new leaves: an allocation
+		without new leaves (no workplan in that year) has to expire on its own, exactly once."""
+		frappe.db.set_value("Leave Type", CARRY_LEAVE_TYPE, "expire_carry_forwarded_leaves_after_days", 0)
+		employee = make_employee(
+			"Expiry Only Carry Forward",
+			[workplan_row(first_day(self.year), last_day(self.year), policy=CARRY_POLICY)],
+		)
+		with frozen_today(first_day(self.next_year)):
+			update_allocation_for_year(
+				frappe.get_doc("Employee", employee.name), first_day(self.next_year), getdate()
+			)
+		allocation = get_allocation(employee.name, CARRY_LEAVE_TYPE, self.next_year)
+		self.assertEqual({e.is_carry_forward for e in ledger_entries(allocation.name)}, {1})
+		self.assertFloatEqual(ledger_sum(allocation.name), CARRY_MAX_DAYS)
+
+		with frozen_today(datetime.date(self.next_year + 1, 1, 2)):
+			process_expired_allocation()
+			process_expired_allocation()
+		self.assertEqual(expiry_entries(allocation.name), [(-CARRY_MAX_DAYS, last_day(self.next_year), 0)])
+		self.assertTrue(frappe.db.get_value("Leave Allocation", allocation.name, "expired"))
+		# the expiry entry does not reduce the unused leaves: carried forward again
+		self.assertFloatEqual(
+			get_carry_forward_days(employee, CARRY_LEAVE_TYPE, last_day(self.next_year), self.next_year + 1),
+			CARRY_MAX_DAYS,
+		)
+
 
 class TestSaveAfterCarryForwardExpiry(WorkplanTestCase):
 	"""Saving an employee recalculates the allocations of the current year. Expired carry forwarded leaves

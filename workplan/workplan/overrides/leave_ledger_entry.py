@@ -19,8 +19,11 @@ def process_expired_allocation():
 	the HRMS functions, so they look exactly like the ones HRMS creates:
 
 	- carry forwarded leaves of leave types with `expire_carry_forwarded_leaves_after_days` expire after
-	  their own end date, separately from the new leaves
-	- otherwise the whole remaining balance expires with the new leaves at the end of the allocation
+	  their own end date, separately from the new leaves, unless the allocation is marked as protected by
+	  parental leave (`custom_carry_forward_protected`, see parental_leave)
+	- otherwise the whole remaining balance expires with the new leaves at the end of the allocation; an
+	  allocation without new leaves (e.g. parental leave for the whole year) expires the same way, triggered
+	  by its carry forward, otherwise it would never get an expiry entry
 
 	Like in HRMS the expiry entry is the marker: ledger entries added to an allocation after it expired do
 	not expire anymore (not relevant for Workplan, which only recalculates the current and the next year).
@@ -33,10 +36,44 @@ def process_expired_allocation():
 
 	for allocation in get_allocations_to_expire():
 		if allocation.is_carry_forward:
-			if allocation.leave_type in leave_types_with_cf_expiry:
+			# carry forward protected by parental leave (§ 17 Abs. 2 BEEG) does not expire on its own: it
+			# expires with the new leaves, that expiry entry does not reduce the unused leaves, so the
+			# remaining days are carried forward again
+			if allocation.leave_type in leave_types_with_cf_expiry and not is_booked_as_protected(allocation):
 				expire_carried_forward_allocation(allocation)
+			elif not has_new_leaves(allocation):
+				# nothing else would expire it: same expiry entry (is_carry_forward = 0) as for the new
+				# leaves, so the remaining days are carried forward like with new leaves
+				expire_allocation(allocation)
 		else:
 			expire_allocation(allocation)
+
+
+def has_new_leaves(allocation) -> bool:
+	"""Whether the allocation has ledger entries of new leaves, whose expiry covers the carry forward as well."""
+	return bool(
+		frappe.db.exists(
+			"Leave Ledger Entry",
+			{
+				"transaction_type": allocation.transaction_type,
+				"transaction_name": allocation.name,
+				"is_carry_forward": 0,
+				"docstatus": 1,
+			},
+		)
+	)
+
+
+def is_booked_as_protected(carry_forward) -> bool:
+	"""Whether the carry forward is protected is stored on the allocation: decided when it was booked
+	(January 1st) and again when parental leave is approved or cancelled before it expired (see
+	parental_leave.refresh_carry_forward_protection). Not derived from the end date: with
+	`expire_carry_forwarded_leaves_after_days` >= 365 the regular carry forward ends with the allocation as well."""
+	return bool(
+		frappe.db.get_value(
+			carry_forward.transaction_type, carry_forward.name, "custom_carry_forward_protected"
+		)
+	)
 
 
 def get_allocations_to_expire() -> list[dict]:
