@@ -73,8 +73,11 @@ def update_allocation_for_year(employee_doc, first_day_of_year_date, today):
 
 
 def get_carry_forward_days(employee_doc, leave_type, from_year_date, to_year):
+	"""Carry forwarded leaves into `to_year` (int): the already booked carry forward or, if there is none yet,
+	the unused leaves of the allocation that covers `from_year_date`."""
 	to_year_first_day = getdate(f"{to_year}-01-01")
 	to_year_last_day = getdate(f"{to_year}-12-31")
+	# expiry entries (is_expired = 1) are carry forward entries as well, but must not reduce the booked value
 	carry_forward = frappe.get_all(
 		"Leave Ledger Entry",
 		["leaves"],
@@ -84,10 +87,12 @@ def get_carry_forward_days(employee_doc, leave_type, from_year_date, to_year):
 			"from_date": ("<=", to_year_last_day),
 			"to_date": (">=", to_year_first_day),
 			"is_carry_forward": 1,
+			"is_expired": 0,
+			"docstatus": 1,
 		},
 	)
 	if carry_forward:
-		return carry_forward[0].leaves
+		return sum(flt(entry.leaves) for entry in carry_forward)
 	unused_leaves = 0.0
 	from_allocation_name = get_allocation_name(employee_doc.name, leave_type, from_year_date)
 	if from_allocation_name:
@@ -260,9 +265,8 @@ def calc_allocation_value(employee_doc, from_date, leave_type):
 		and not (allocation_doc and allocation_doc.carry_forward == 1)
 	):
 		last_day_last_year = getdate(f"{from_date.year - 1}-12-31")
-		first_day_this_year = getdate(f"{from_date.year}-01-01")
 		carry_forward_days = get_carry_forward_days(
-			employee_doc, leave_type, last_day_last_year, first_day_this_year
+			employee_doc, leave_type, last_day_last_year, from_date.year
 		)
 		days_allocated += carry_forward_days
 
@@ -304,6 +308,7 @@ def custom_update_leave_ledger_entries(leave_allocation: LeaveAllocation, submit
 	)
 
 	if flt(leave_allocation.custom_carried_forward):
+		# without the expiry entries (is_expired = 1): expired carry forwarded leaves are booked, not missing
 		entries = frappe.get_all(
 			"Leave Ledger Entry",
 			fields=["leaves"],
@@ -312,6 +317,8 @@ def custom_update_leave_ledger_entries(leave_allocation: LeaveAllocation, submit
 				"leave_type": leave_allocation.leave_type,
 				"transaction_name": leave_allocation.name,
 				"is_carry_forward": 1,
+				"is_expired": 0,
+				"docstatus": 1,
 				"employee": leave_allocation.employee,
 			},
 		)
