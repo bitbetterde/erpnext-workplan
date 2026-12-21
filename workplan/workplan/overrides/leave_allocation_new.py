@@ -127,14 +127,7 @@ def get_carry_forward_days(employee_doc, leave_type, from_year_date, to_year):
 		):
 			# § 17 Abs. 2 BEEG: the protected carry forward expires at the end of its year, only the new leaves
 			# of that year are carried forward regularly; leaves taken count against the carry forward first
-			unused_leaves = min(
-				unused_leaves,
-				max(
-					flt(from_allocation_doc.new_leaves_allocated)
-					- flt(from_allocation_doc.custom_carried_forward),
-					0,
-				),
-			)
+			unused_leaves = min(unused_leaves, max(get_booked_new_leaves(from_allocation_doc), 0))
 		if unused_leaves:
 			max_carry_forwarded_leaves = frappe.db.get_value(
 				"Leave Type", leave_type, "maximum_carry_forwarded_leaves"
@@ -146,6 +139,27 @@ def get_carry_forward_days(employee_doc, leave_type, from_year_date, to_year):
 			):
 				unused_leaves = flt(max_carry_forwarded_leaves)
 	return unused_leaves
+
+
+def get_booked_new_leaves(allocation_doc) -> float:
+	"""New leaves of the allocation without its carry forward (`new_leaves_allocated` - `custom_carried_forward`),
+	summed up from its ledger entries. Not read from the allocation: HRMS (>= 15.64) sets `new_leaves_allocated`
+	and `total_leaves_allocated` to 0 when the allocation expires (expire_allocation), the ledger entries are kept.
+	The expiry entries (is_expired = 1) are not part of the new leaves."""
+	entries = frappe.get_all(
+		"Leave Ledger Entry",
+		fields=["leaves"],
+		filters={
+			"transaction_type": "Leave Allocation",
+			"transaction_name": allocation_doc.name,
+			"employee": allocation_doc.employee,
+			"leave_type": allocation_doc.leave_type,
+			"is_carry_forward": 0,
+			"is_expired": 0,
+			"docstatus": 1,
+		},
+	)
+	return sum(flt(entry.leaves) for entry in entries)
 
 
 def insert_new_allocation(

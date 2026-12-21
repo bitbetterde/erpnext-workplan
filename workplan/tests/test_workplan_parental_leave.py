@@ -32,9 +32,11 @@ from workplan.tests.utils import (
 	make_employee,
 	make_leave_application,
 	nth_weekday,
+	sorted_workplans,
 	workplan_row,
 )
 from workplan.workplan.overrides.leave_allocation_new import (
+	get_booked_new_leaves,
 	get_carry_forward_days,
 	update_all_allocations,
 	remove_allocation,
@@ -531,6 +533,35 @@ class TestParentalLeaveCarryForward(ParentalLeaveTestCase):
 		self.assertTrue(is_carry_forward_protected(self.employee.name, CARRY_LEAVE_TYPE, year_after_next))
 		self.assertFalse(is_carry_forward_amount_protected(self.employee.name, year_after_next))
 		self.assertFloatEqual(self.carry_forward_into_the_year_after_next(), new_leaves)
+
+	def test_new_leaves_of_the_protected_allocation_are_read_from_the_ledger_after_its_expiry(self):
+		# HRMS (>= 15.64) sets new_leaves_allocated and total_leaves_allocated to 0 when the allocation expires,
+		# the new leaves carried forward are summed up from the ledger: before the expiry they equal
+		# new_leaves_allocated - custom_carried_forward, also with additional entries of a changed workplan
+		allocation, carried_forward, _new_leaves = self.book_protected_carry_forward_without_maximum()
+		# half time from March of the next year, changed in that year (the carry forward is only recalculated
+		# in the year of the allocation)
+		with frozen_today(date(self.next_year, 2, 15)):
+			employee = frappe.get_doc("Employee", self.employee.name)
+			sorted_workplans(employee)[0].end = date(self.next_year, 2, 28)
+			employee.append(
+				"custom_workplans",
+				workplan_row(date(self.next_year, 3, 1), hours=HALF_TIME, policy=CARRY_POLICY),
+			)
+			employee.save()
+
+		allocation.reload()
+		self.assertFloatEqual(flt(allocation.custom_carried_forward), carried_forward)
+		self.assertGreater(len([e for e in ledger_entries(allocation.name) if not e.is_carry_forward]), 1)
+		new_leaves = flt(allocation.new_leaves_allocated) - carried_forward
+		self.assertGreater(new_leaves, 0)
+		self.assertFloatEqual(get_booked_new_leaves(allocation), new_leaves)
+
+		carry_forward = self.carry_forward_into_the_year_after_next()
+		allocation.reload()
+		self.assertTrue(allocation.expired)
+		self.assertFloatEqual(get_booked_new_leaves(allocation), new_leaves)
+		self.assertFloatEqual(carry_forward, new_leaves)
 
 	def assertCarryForwardBooked(self, allocation, carry_forward, to_date, protected):
 		"""The carry forward is booked as carry forward (not as new leaves), whatever path created the allocation."""
