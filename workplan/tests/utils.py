@@ -95,6 +95,12 @@ def expected_allocation(segments, year: int) -> float:
 	return total
 
 
+def expected_reduction(year: int, months: float, annual: float = 30, weekly_hours: float = 40) -> float:
+	"""Reference implementation of the parental leave reduction (§ 17 Abs. 1 BEEG): 1/12 of the annual
+	allocation per full month, scaled like the allocation (366/365 in leap years)."""
+	return months / 12 * annual * weekly_hours / 40 * days_in_year(first_day(year), last_day(year)) / 365
+
+
 def expected_leave_days(plan, from_date, to_date, holidays=(), include_holidays=False) -> float:
 	"""Reference implementation of the leave day calculation: day by day, hours of the workplan valid on
 	that day (0 if none), weekends/holidays count 0 unless include_holidays, divided by 8."""

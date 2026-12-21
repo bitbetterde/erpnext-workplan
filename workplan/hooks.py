@@ -149,6 +149,10 @@ doc_events = {
 	"Leave Allocation": {
 		"on_update_after_submit": "workplan.workplan.overrides.leave_allocation_new.on_update_after_submit",
 	},
+	"Leave Application": {
+		"on_submit": "workplan.workplan.overrides.parental_leave.on_leave_application_change",
+		"on_cancel": "workplan.workplan.overrides.parental_leave.on_leave_application_change",
+	},
 }
 
 # Scheduled Tasks
