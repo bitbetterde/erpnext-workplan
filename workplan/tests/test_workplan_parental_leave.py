@@ -48,7 +48,10 @@ from workplan.workplan.overrides.parental_leave import (
 	is_carry_forward_amount_protected,
 	is_carry_forward_protected,
 	is_parental_leave_type,
+	is_reduced_by_parental_leave,
 )
+
+REDUCED_LEAVE_TYPES_PATH = "workplan.workplan.overrides.parental_leave.REDUCED_LEAVE_TYPES"
 
 
 def date(year, month, day):
@@ -81,6 +84,10 @@ class ParentalLeaveTestCase(WorkplanTestCase):
 			is_carry_forward=0,
 			include_holiday=0,
 		)
+		# the test leave types stand in for the "Vacation" leave type, the only one reduced by parental leave
+		reduced_leave_types = mock.patch(REDUCED_LEAVE_TYPES_PATH, (LEAVE_TYPE, CARRY_LEAVE_TYPE))
+		reduced_leave_types.start()
+		cls.addClassCleanup(reduced_leave_types.stop)
 
 	def parental_leave(self, employee, from_date, to_date):
 		return make_approved_leave_application(employee, PARENTAL_LEAVE_TYPE, from_date, to_date)
@@ -120,6 +127,13 @@ class TestParentalLeaveHelpers(ParentalLeaveTestCase):
 		self.assertTrue(is_parental_leave_type("Parental leave"))
 		self.assertFalse(is_parental_leave_type(LEAVE_TYPE))
 		self.assertFalse(is_parental_leave_type(None))
+
+	def test_only_vacation_is_reduced_by_parental_leave(self):
+		with mock.patch(REDUCED_LEAVE_TYPES_PATH, ("Vacation",)):
+			self.assertTrue(is_reduced_by_parental_leave("Vacation"))
+			self.assertTrue(is_reduced_by_parental_leave("vacation"))
+			self.assertFalse(is_reduced_by_parental_leave(LEAVE_TYPE))
+			self.assertFalse(is_reduced_by_parental_leave(None))
 
 	def test_adjoining_applications_are_merged(self):
 		employee = make_employee("Parental Helpers", [workplan_row(first_day(self.year))])
@@ -193,6 +207,12 @@ class TestParentalLeaveReduction(ParentalLeaveTestCase):
 			self.next_year,
 			expected_allocation([(first_day(self.year), None, 40, 30)], self.next_year) - expected_reduction(self.next_year, 2),
 		)
+
+	def test_other_leave_types_are_not_reduced(self):
+		# § 17 Abs. 1 BEEG applies to the vacation only: other calculated leave types keep their allocation
+		with mock.patch(REDUCED_LEAVE_TYPES_PATH, ("Vacation",)):
+			self.parental_leave(self.employee.name, date(self.year, 4, 1), date(self.year, 5, 31))
+			self.assertAllocationValue(self.employee.name, LEAVE_TYPE, self.year, self.base)
 
 	def test_whole_year_parental_leave(self):
 		self.parental_leave(self.employee.name, first_day(self.year), last_day(self.year))

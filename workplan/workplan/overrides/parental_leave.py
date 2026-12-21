@@ -1,6 +1,7 @@
 """Parental leave (Elternzeit) in the vacation calculation, § 17 BEEG.
 
-- § 17 Abs. 1: the annual vacation is reduced by 1/12 for every full calendar month of parental leave.
+- § 17 Abs. 1: the annual vacation is reduced by 1/12 for every full calendar month of parental leave. Only
+  the vacation (REDUCED_LEAVE_TYPES), other automatically calculated leave types are not reduced.
 - § 17 Abs. 2: the remaining vacation the employee could not take before the parental leave is granted after
   it. Two checks:
   - Expiry (is_carry_forward_protected): carried forward vacation does not expire at the regular carry forward
@@ -22,7 +23,7 @@ not expired, its protection: the flag and the end date of its ledger entries (se
 refresh_carry_forward_protection), not its amount. Parental leave of the previous year approved only after
 January 1st therefore does not raise the booked amount anymore (rare: § 16 BEEG requires notice 7 weeks ahead).
 
-Parental leave is recorded as approved Leave Application of the leave type "Parental Leave" (an LWP leave
+Parental leave is recorded as approved Leave Application of the leave type "Parental leave" (an LWP leave
 type, so no allocation is needed). Part-time work during parental leave is a workplan with reduced hours and
 no parental leave application, so it does not reduce the vacation.
 
@@ -35,12 +36,19 @@ import datetime
 import frappe
 from frappe.utils import add_days, flt, getdate
 
-PARENTAL_LEAVE_TYPE = "Parental Leave"
+PARENTAL_LEAVE_TYPE = "Parental leave"
+# leave types reduced by parental leave (§ 17 Abs. 1 BEEG applies to the vacation only)
+REDUCED_LEAVE_TYPES = ("Vacation",)
 
 
 def is_parental_leave_type(leave_type) -> bool:
 	# compared case-insensitively like the database does
 	return (leave_type or "").strip().lower() == PARENTAL_LEAVE_TYPE.lower()
+
+
+def is_reduced_by_parental_leave(leave_type) -> bool:
+	# compared case-insensitively like the database does
+	return (leave_type or "").strip().lower() in {name.lower() for name in REDUCED_LEAVE_TYPES}
 
 
 def get_parental_leave_periods(employee, from_date, to_date) -> list[tuple[datetime.date, datetime.date]]:
@@ -85,7 +93,11 @@ def calc_parental_leave_reduction(employee_doc, year: int, leave_type) -> float:
 	"""1/12 of the annual allocation for every full month of parental leave. The annual allocation is the
 	one of the workplan valid in that month (policy value * weekly hours / 40), weighted by days if the
 	workplan changes within the month, and scaled like the allocation itself (fraction_of_year: 366/365 in
-	leap years), so twelve months of parental leave remove the whole allocation."""
+	leap years), so twelve months of parental leave remove the whole allocation. 0 for leave types other than
+	REDUCED_LEAVE_TYPES."""
+	if not is_reduced_by_parental_leave(leave_type):
+		return 0.0
+
 	from workplan.workplan.overrides.leave_allocation_new import (
 		calc_workplan_sum,
 		fraction_of_year,
